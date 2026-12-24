@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>настюша любіма</title>
+<style>
+  html, body {
+    margin: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    background: #000;
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #000;
+  }
+  /* Invisible probe: lets JS read the safe-area insets in px. */
+  #safe {
+    position: fixed;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+             env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  }
+</style>
+</head>
+<body>
+<canvas id="stage" role="img" aria-label="Квітка з літер: настюша любіма"></canvas>
+<div id="safe" aria-hidden="true"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* ------------------------------------------------------------------ *
+   *  1. Reference constants (bloom.py)
+   * ------------------------------------------------------------------ */
+  const WORD = 'настюша любіма ';           // trailing space is part of the cadence
+  const LAYERS = [[3, 0.30], [4, 0.42], [5, 0.55], [5, 0.67], [6, 0.80]];
+  const CYCLE_SEC = 15.0;
+  const RENDER_END = 10.6;
+  const GRID_U = 16, GRID_V = 13;           // minimum sampling grid, raised in layout()
+  const YAW_SPEED = 0.45;
+  const GLOW_RADIUS = 5, GLOW_STRENGTH = 0.55;
+  const FADE_SEC = 1.7;
+
+  // The reference light is written in screen space, where Y points down.
+  // This scene is Y-up, so its Y is negated: same light, from the upper left.
+  const LIGHT_REF = [-0.45, -0.70, 0.55];
+  const LIGHT_LEN = Math.hypot(LIGHT_REF[0], LIGHT_REF[1], LIGHT_REF[2]);
+  const LX = LIGHT_REF[0] / LIGHT_LEN;
+  const LY = -LIGHT_REF[1] / LIGHT_LEN;
+  const LZ = LIGHT_REF[2] / LIGHT_LEN;
+
+  /* ------------------------------------------------------------------ *
+   *  2. Tuned constants
+   * ------------------------------------------------------------------ */
+  const FONT_STACK = 'ui-monospace, "SF Mono", "JetBrains Mono", "Roboto Mono", Menlo, Consolas, monospace';
+  const FONT_WEIGHT = 700;
+  const ROW_STEP = 0.95;                    // cellH / fontSize
+  const COLS_MIN = 88, COLS_MAX = 130;      // cells across the short side: phone .. desktop
+  const CELL_CSS = 4.4;                     // preferred cell width in CSS px between those limits
+  const FILL = 0.88;                        // flower diameter / short side
+  const PITCH = 50 * Math.PI / 180;         // camera elevation
+  const CAM_DIST = 3.4;
+  const SIN_P = Math.sin(PITCH), COS_P = Math.cos(PITCH);
+  const CAM_Y = CAM_DIST * SIN_P, CAM_Z = CAM_DIST * COS_P;
+
+  // Petal form
+  const HALF_WIDTH = 0.33;                  // half of the petal width, in units of width(u)
+  const CUP = 2.6;                          // sideways cupping of an open petal
+  const ROLL = 0.10;                        // tilts each petal so one edge tucks under its neighbour
+  // Occlusion on top of the reference shade(), so that petals separate at glyph resolution.
+  // Set BASE_DARK to 1 and EDGE_DARK to 0 for the bare reference formula.
+  const BASE_DARK = 0.20, BASE_SPAN = 0.70; // light left at a petal's root, and how far up it fades
+  const EDGE_DARK = 0.60;                   // shadow cast on the petal behind an overlapping edge
+
+  const SPINE_N = 100;                      // spine table step = 0.01 = DU
+  const DU = 0.01, DV = 0.01;
+  const U_MIN = 0.01, U_MAX = 0.985;        // keeps the zero-width tips out of the grid
+
+  const SHADE_MAX = 1.25;
+  const LEVELS = 64;                        // pink ramp resolution
+  const RAMP = [
+    [0.00, 0x28, 0x02, 0x10],
+    [0.35, 0x9e, 0x12, 0x4a],
+    [0.62, 0xe6, 0x2b, 0x78],
+    [0.85, 0xff, 0x88, 0xc2],
+    [1.05, 0xff, 0xf2, 0xf8],
+    [1.25, 0xff, 0xff, 0xff]
+  ];
+
+  /* ------------------------------------------------------------------ *
+   *  3. Math helpers
+   * ------------------------------------------------------------------ */
+  const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+  const mix = (a, b, t) => a + (b - a) * t;
+  const ease = x => { x = 1 - clamp(x, 0, 1); return 1 - x * x * x; };
+  const smooth = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  const curl = (layer, bloom) => mix(0.2, 0.50 + layer * 0.10, bloom);
+  const bloomAt = t => ease(clamp((t - 0.7) / 4.3, 0, 1));
+  const growthAt = t => smooth((t - 0.10) / 1.0);
+
+  function pinkCss(shade) {
+    const s = clamp(shade, 0, SHADE_MAX);
+    let i = 1;
+    while (i < RAMP.length - 1 && s > RAMP[i][0]) i++;
+    const a = RAMP[i - 1], b = RAMP[i];
+    const k = clamp((s - a[0]) / (b[0] - a[0]), 0, 1);
+    return 'rgb(' + Math.round(mix(a[1], b[1], k)) + ',' +
+                    Math.round(mix(a[2], b[2], k)) + ',' +
+                    Math.round(mix(a[3], b[3], k)) + ')';
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  4. Petal surface. Every petal of a layer has the same local shape,
+   *     so it is meshed once per layer and only rotated per petal.
+   * ------------------------------------------------------------------ */
+  const spineR = new Float64Array(SPINE_N + 3);
+  const spineH = new Float64Array(SPINE_N + 3);
+  const ROW = new Float64Array(6), ROW_U = new Float64Array(6);
+  const P = new Float64Array(3), PU = new Float64Array(3), PV = new Float64Array(3);
+
+  // Current petal, set by beginPetal()
+  let pLen = 0, pTilt = 0, pCurl = 0, pOpen = 0;
+
+  // Integrates the spine: a(u) = tilt + curl * u^2, measured from +Y.
+  function beginPetal(layer, bloom) {
+    pLen = LAYERS[layer][1];
+    pOpen = ease(bloom);
+    pTilt = mix(0.06, 0.30 + layer * 0.21, pOpen);
+    pCurl = curl(layer, bloom);
+    const ds = pLen / SPINE_N;
+    spineR[0] = spineH[0] = 0;
+    for (let k = 1; k < spineR.length; k++) {
+      const u = (k - 0.5) / SPINE_N;
+      const a = pTilt + pCurl * u * u;
+      spineR[k] = spineR[k - 1] + Math.sin(a) * ds;
+      spineH[k] = spineH[k - 1] + Math.cos(a) * ds;
+    }
+  }
+
+  // Everything that is constant along one cross-section u goes into row, so that
+  // walking across v costs a single sin/cos pair per point.
+  // row: [radius, height, cos a, sin a, half width, sideways curvature]
+  function petalRow(u, row) {
+    const f = u * SPINE_N, k = f | 0, fr = f - k;
+    const a = pTilt + pCurl * u * u;
+    const width = pLen * Math.pow(Math.max(0, Math.sin(Math.PI * u)), 0.75);
+    // Sideways curvature: wrapped round the axis in the bud, a shallow cup when open.
+    const kBud = 1 / (0.05 + 0.16 * pLen * Math.sin(Math.PI * Math.min(1, u * 0.85 + 0.08)));
+    row[0] = spineR[k] + (spineR[k + 1] - spineR[k]) * fr;
+    row[1] = spineH[k] + (spineH[k + 1] - spineH[k]) * fr;
+    row[2] = Math.cos(a);
+    row[3] = Math.sin(a);
+    row[4] = width * HALF_WIDTH;
+    row[5] = mix(kBud, CUP / pLen, pOpen);
+  }
+
+  // Writes (radial, height, lateral) of the surface point (row, v) into out.
+  function rowPoint(row, v, out) {
+    const kap = row[5];
+    const th = clamp(kap * v * row[4], -2.7, 2.7);
+    const lateral = Math.sin(th) / kap;
+    const lift = (1 - Math.cos(th)) / kap + ROLL * pOpen * lateral;
+    out[0] = row[0] - lift * row[2];
+    out[1] = row[1] + lift * row[3];
+    out[2] = lateral;
+  }
+
+  let meshes = [];          // per layer: { n, uSteps, vSteps, data }
+  let meshBloom = -1;       // bloom value the meshes were built for
+
+  // STRIDE floats per vertex: position xyz, normal xyz (local petal frame), occlusion
+  const STRIDE = 7;
+  function buildMeshes(bloom) {
+    if (bloom === meshBloom) return;
+    meshBloom = bloom;
+    for (let li = 0; li < LAYERS.length; li++) {
+      const m = meshes[li], d = m.data;
+      beginPetal(li, bloom);
+      let o = 0;
+      for (let iu = 0; iu < m.uSteps; iu++) {
+        const u = mix(U_MIN, U_MAX, iu / (m.uSteps - 1));
+        const wRel = Math.pow(Math.max(0, Math.sin(Math.PI * u)), 0.75);
+        const vn = Math.max(5, Math.ceil(m.vSteps * wRel));
+        petalRow(u, ROW);
+        petalRow(u + DU, ROW_U);
+        const occ = mix(BASE_DARK, 1, smooth(u / BASE_SPAN));
+        for (let iv = 0; iv < vn; iv++) {
+          const v = -1 + 2 * iv / (vn - 1);
+          rowPoint(ROW, v, P);
+          rowPoint(ROW_U, v, PU);
+          rowPoint(ROW, v + DV, PV);
+          const ax = PU[0] - P[0], ay = PU[1] - P[1], az = PU[2] - P[2];
+          const bx = PV[0] - P[0], by = PV[1] - P[1], bz = PV[2] - P[2];
+          let nx = ay * bz - az * by;
+          let ny = az * bx - ax * bz;
+          let nz = ax * by - ay * bx;
+          const nl = Math.sqrt(nx * nx + ny * ny + nz * nz);
+          if (nl > 1e-9) { nx /= nl; ny /= nl; nz /= nl; }
+          else {                                  // degenerate: use the spine normal
+            nx = -ROW[2]; ny = ROW[3]; nz = 0;
+          }
+          d[o] = P[0]; d[o + 1] = P[1]; d[o + 2] = P[2];
+          d[o + 3] = nx; d[o + 4] = ny; d[o + 5] = nz;
+          d[o + 6] = occ;
+          o += STRIDE;
+        }
+      }
+      m.n = o;
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  5. Canvases, layout, glyph atlas
+   * ------------------------------------------------------------------ */
+  const canvas = document.getElementById('stage');
+  const safeProbe = document.getElementById('safe');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let W = 0, H = 0, viewW = 0, dpr = 1;     // W, H in device px
+  let cellW = 0, cellH = 0, cols = 0, rows = 0;
+  let gridX = 0, gridY = 0;                 // device px of cell (0, 0)
+  let centerX = 0, centerY = 0;             // device px of the flower centre
+  let focal = 0, shiftY = 0;                // projection scale (device px), optical centring
+  let zbuf, shadeBuf, hitBuf;               // hitBuf: 0 empty, 1.. petal id
+
+  const glow = [];                          // glow[0] = 1/2 size, glow[1] = 1/4, ...
+  let glowLevels = 0;
+
+  const LETTERS = Array.from(new Set(WORD.replace(/\s/g, '')));
+  const WORD_IDX = Int8Array.from(Array.from(WORD), c => LETTERS.indexOf(c));  // -1 = space
+  const WORD_LEN = WORD_IDX.length;
+  const ATLAS_COLS = 32;
+  const atlas = document.createElement('canvas');
+  const actx = atlas.getContext('2d');
+  let sprW = 0, sprH = 0, pad = 0;
+
+  function buildAtlas(fontPx) {
+    const total = LEVELS * LETTERS.length;
+    pad = Math.ceil(fontPx * 0.3);
+    sprW = cellW + pad * 2;
+    sprH = cellH + pad * 2;
+    atlas.width = ATLAS_COLS * sprW;
+    atlas.height = Math.ceil(total / ATLAS_COLS) * sprH;
+    actx.font = FONT_WEIGHT + ' ' + fontPx + 'px ' + FONT_STACK;
+    actx.textAlign = 'center';
+    actx.textBaseline = 'alphabetic';
+    for (let c = 0; c < LEVELS; c++) {
+      actx.fillStyle = pinkCss(c / (LEVELS - 1) * SHADE_MAX);
+      for (let g = 0; g < LETTERS.length; g++) {
+        const id = c * LETTERS.length + g;
+        actx.fillText(LETTERS[g],
+          (id % ATLAS_COLS) * sprW + sprW / 2,
+          ((id / ATLAS_COLS) | 0) * sprH + pad + Math.round(cellH * 0.76));
+      }
+    }
+  }
+
+  // Draws glyph g in colour c with its cell's top-left corner at (x, y).
+  function drawGlyph(c, g, x, y) {
+    const id = c * LETTERS.length + g;
+    ctx.drawImage(atlas, (id % ATLAS_COLS) * sprW, ((id / ATLAS_COLS) | 0) * sprH, sprW, sprH,
+                  x - pad, y - pad, sprW, sprH);
+  }
+
+  // Projected bounds of the open flower over a full turn, for a focal length of 1.
+  function measureFlower() {
+    let halfW = 0, yMin = Infinity, yMax = -Infinity;
+    for (let li = 0; li < LAYERS.length; li++) {
+      beginPetal(li, 1);
+      for (let iu = 0; iu <= 24; iu++) {
+        petalRow(mix(U_MIN, U_MAX, iu / 24), ROW);
+        for (let iv = 0; iv <= 8; iv++) {
+          rowPoint(ROW, -1 + iv / 4, P);
+          for (let q = 0; q < 36; q++) {
+            const c = Math.cos(q * Math.PI / 18), s = Math.sin(q * Math.PI / 18);
+            const x = P[0] * c - P[2] * s, z = P[0] * s + P[2] * c;
+            const zc = CAM_DIST - (P[1] * SIN_P + z * COS_P);
+            const sx = Math.abs(x / zc), sy = -(P[1] * COS_P - z * SIN_P) / zc;
+            if (sx > halfW) halfW = sx;
+            if (sy < yMin) yMin = sy;
+            if (sy > yMax) yMax = sy;
+          }
+        }
+      }
+    }
+    return { size: Math.max(halfW * 2, yMax - yMin), midY: (yMin + yMax) / 2 };
+  }
+  const FLOWER = measureFlower();
+
+  function layout() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    viewW = canvas.clientWidth || window.innerWidth;
+    const viewH = canvas.clientHeight || window.innerHeight;
+    W = Math.max(1, Math.round(viewW * dpr));
+    H = Math.max(1, Math.round(viewH * dpr));
+    canvas.width = W;
+    canvas.height = H;
+
+    const cs = getComputedStyle(safeProbe);
+    const sl = (parseFloat(cs.paddingLeft) || 0) * dpr, sr = (parseFloat(cs.paddingRight) || 0) * dpr;
+    const st = (parseFloat(cs.paddingTop) || 0) * dpr, sb = (parseFloat(cs.paddingBottom) || 0) * dpr;
+    const side = Math.max(40, Math.min(W - sl - sr, H - st - sb));
+    centerX = Math.round(sl + (W - sl - sr) / 2);
+    centerY = Math.round(st + (H - st - sb) / 2);
+
+    // Whole-pixel cells keep the glyphs evenly spaced; the font follows the cell.
+    actx.font = FONT_WEIGHT + ' 100px ' + FONT_STACK;
+    const advance = (actx.measureText('Ж').width || 60) / 100;
+    cellW = Math.max(5, Math.round(side / clamp(side / dpr / CELL_CSS, COLS_MIN, COLS_MAX)));
+    const fontPx = cellW / advance;
+    cellH = Math.max(5, Math.round(fontPx * ROW_STEP));
+    buildAtlas(fontPx);
+
+    cols = Math.ceil(W / cellW) + 1;
+    rows = Math.ceil(H / cellH) + 1;
+    gridX = Math.round(centerX - cols * cellW / 2);
+    gridY = Math.round(centerY - rows * cellH / 2);
+    zbuf = new Float32Array(cols * rows);
+    shadeBuf = new Float32Array(cols * rows);
+    hitBuf = new Uint8Array(cols * rows);
+
+    focal = side * FILL / FLOWER.size;
+    shiftY = -FLOWER.midY * focal;
+
+    // Sampling dense enough that neighbouring samples never skip a cell.
+    const cellsPerUnit = focal / (CAM_DIST - 0.55) / cellW;
+    meshes = LAYERS.map(([, len]) => {
+      const uSteps = Math.max(GRID_U, Math.ceil(len * cellsPerUnit * 1.35));
+      const vSteps = Math.max(GRID_V, Math.ceil(len * cellsPerUnit * 2 * HALF_WIDTH * 1.45));
+      return { n: 0, uSteps, vSteps, data: new Float32Array(uSteps * (vSteps + 5) * STRIDE) };
+    });
+    meshBloom = -1;
+
+    // Each pyramid level doubles the blur, so the level count sets the radius.
+    const radius = GLOW_RADIUS * dpr * Math.max(1, side / dpr / 390);
+    glowLevels = clamp(Math.round(Math.log2(radius)), 2, 5);
+    for (let i = 0; i < glowLevels; i++) {
+      if (!glow[i]) {
+        const c = document.createElement('canvas');
+        glow[i] = { c, g: c.getContext('2d') };
+      }
+      glow[i].c.width = (W >> (i + 1)) + 2;
+      glow[i].c.height = (H >> (i + 1)) + 2;
+      glow[i].g.imageSmoothingEnabled = true;
+    }
+    ctx.imageSmoothingEnabled = true;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  6. Z-buffer rasteriser
+   * ------------------------------------------------------------------ */
+  function rasterize(t) {
+    zbuf.fill(Infinity);
+    shadeBuf.fill(0);
+    hitBuf.fill(0);
+    const grow = growthAt(t);
+    if (grow < 0.004) return;
+
+    const bloom = bloomAt(t);
+    const yaw = t * YAW_SPEED;
+    buildMeshes(bloom);
+
+    const ox = (centerX - gridX) / cellW, oy = (centerY + shiftY - gridY) / cellH;
+    const fx = focal / cellW, fy = focal / cellH;      // separate scales keep it round
+
+    let petalId = 0;
+    for (let li = 0; li < LAYERS.length; li++) {
+      const k = LAYERS[li][0], d = meshes[li].data, n = meshes[li].n;
+      for (let i = 0; i < k; i++) {
+        petalId++;
+        const ang = 2 * Math.PI * i / k + li * 0.07 + yaw;
+        const c = Math.cos(ang), s = Math.sin(ang);
+        for (let o = 0; o < n; o += STRIDE) {
+          const lr = d[o] * grow, wy = d[o + 1] * grow, ll = d[o + 2] * grow;
+          const wx = lr * c - ll * s, wz = lr * s + ll * c;
+          const zc = Math.max(0.1, CAM_DIST - (wy * SIN_P + wz * COS_P));
+          const gx = ox + fx * wx / zc;
+          const gy = oy - fy * (wy * COS_P - wz * SIN_P) / zc;
+          if (!(gx >= 0 && gx < cols && gy >= 0 && gy < rows)) continue;
+          const idx = (gy | 0) * cols + (gx | 0);
+          if (zc >= zbuf[idx]) continue;
+          zbuf[idx] = zc;
+          hitBuf[idx] = petalId;
+
+          let nx = d[o + 3] * c - d[o + 5] * s;
+          let ny = d[o + 4];
+          let nz = d[o + 3] * s + d[o + 5] * c;
+          // Petals are two-sided sheets: light the side the camera sees.
+          if (-nx * wx + ny * (CAM_Y - wy) + nz * (CAM_Z - wz) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+          const dif = nx * LX + ny * LY + nz * LZ;
+          const e = 1 - Math.abs(ny);
+          const shade = 0.10 + 0.78 * (dif > 0 ? dif : 0) + e * e * 0.35;
+          shadeBuf[idx] = shade * d[o + 6];
+        }
+      }
+    }
+    if (EDGE_DARK > 0) shadeEdges();
+  }
+
+  // How strongly the cell j, when it belongs to a nearer petal, shadows a cell of petal id at depth z.
+  function overlap(j, id, z) {
+    const other = hitBuf[j];
+    if (other === 0 || other === id) return 0;
+    return clamp((z - zbuf[j]) * 14 - 0.3, 0, 1);
+  }
+
+  function shadeEdges() {
+    for (let y = 1; y < rows - 1; y++) {
+      for (let x = 2, idx = y * cols + 2; x < cols - 2; x++, idx++) {
+        const id = hitBuf[idx];
+        if (id === 0) continue;
+        const z = zbuf[idx];
+        const near = Math.max(overlap(idx - 1, id, z), overlap(idx + 1, id, z),
+                              overlap(idx - cols, id, z), overlap(idx + cols, id, z));
+        const far = Math.max(overlap(idx - 2, id, z), overlap(idx + 2, id, z));
+        shadeBuf[idx] *= 1 - EDGE_DARK * Math.max(near, far * 0.6);
+      }
+    }
+  }
+
+  const colorOf = idx =>
+    (clamp(shadeBuf[idx] / SHADE_MAX, 0, 1) * (LEVELS - 1) + 0.5) | 0;
+
+  // Letter for a cell, or -1 for the space.
+  function letterOf(x, y) {
+    return WORD_IDX[(x + y * 3) % WORD_LEN];
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  7. Drawing and glow
+   * ------------------------------------------------------------------ */
+  let bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;   // device px bounds of what was drawn
+  function resetBounds() { bx0 = by0 = Infinity; bx1 = by1 = -Infinity; }
+  function growBounds(x, y) {
+    if (x < bx0) bx0 = x;
+    if (y < by0) by0 = y;
+    if (x > bx1) bx1 = x;
+    if (y > by1) by1 = y;
+  }
+
+  function clearStage() {
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+    resetBounds();
+  }
+
+  function drawCells() {
+    for (let y = 0, idx = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++, idx++) {
+        if (hitBuf[idx] === 0) continue;
+        const g = letterOf(x, y);
+        if (g < 0) continue;
+        const px = gridX + x * cellW, py = gridY + y * cellH;
+        drawGlyph(colorOf(idx), g, px, py);
+        growBounds(px, py);
+      }
+    }
+  }
+
+  // Bloom without shadowBlur or ctx.filter: halve the picture several times,
+  // fold the small copies back up, then add the result over the sharp glyphs.
+  function applyGlow() {
+    if (bx1 < bx0) return;
+    const unit = 1 << glowLevels, m = unit * 3;
+    const rx = Math.max(0, Math.floor((bx0 - m) / unit) * unit);
+    const ry = Math.max(0, Math.floor((by0 - m) / unit) * unit);
+    const rw = Math.ceil((Math.min(W, bx1 + cellW + m) - rx) / unit) * unit;
+    const rh = Math.ceil((Math.min(H, by1 + cellH + m) - ry) / unit) * unit;
+    if (rw <= 0 || rh <= 0) return;
+
+    let src = canvas, sx = rx, sy = ry, sw = rw, sh = rh;
+    for (let i = 0; i < glowLevels; i++) {
+      const g = glow[i].g, dw = sw / 2, dh = sh / 2;
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = 'copy';
+      g.drawImage(src, sx, sy, sw, sh, 0, 0, dw, dh);
+      src = glow[i].c; sx = sy = 0; sw = dw; sh = dh;
+    }
+    for (let i = glowLevels - 1; i > 0; i--) {
+      const g = glow[i - 1].g;
+      g.globalCompositeOperation = 'source-over';
+      g.globalAlpha = 0.6;
+      g.drawImage(glow[i].c, 0, 0, sw, sh, 0, 0, sw * 2, sh * 2);
+      sw *= 2; sh *= 2;
+    }
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = GLOW_STRENGTH;
+    ctx.drawImage(glow[0].c, 0, 0, sw, sh, rx, ry, rw, rh);
+    ctx.drawImage(glow[1].c, 0, 0, sw / 2, sh / 2, rx, ry, rw, rh);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  8. Dissolve particles. Stored in cell units relative to the flower
+   *     centre, so a resize in mid-flight needs no fix-up.
+   * ------------------------------------------------------------------ */
+  let dissolveReady = false, pCount = 0;
+  let ppx, ppy, pvx, pphase, palpha, pdelay, pcolor, pletter;
+
+  function snapshotParticles() {
+    rasterize(RENDER_END);
+    let n = 0, minX = Infinity, maxX = -Infinity;
+    for (let y = 0, idx = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++, idx++) {
+        if (hitBuf[idx] === 0 || letterOf(x, y) < 0) continue;
+        n++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+      }
+    }
+    ppx = new Float32Array(n); ppy = new Float32Array(n); pvx = new Float32Array(n);
+    pphase = new Float32Array(n); palpha = new Float32Array(n).fill(1); pdelay = new Float32Array(n);
+    pcolor = new Uint8Array(n); pletter = new Uint8Array(n);
+
+    const span = Math.max(1, maxX - minX);
+    const ox = (centerX - gridX) / cellW, oy = (centerY - gridY) / cellH;
+    let p = 0;
+    for (let y = 0, idx = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++, idx++) {
+        if (hitBuf[idx] === 0) continue;
+        const g = letterOf(x, y);
+        if (g < 0) continue;
+        ppx[p] = x - ox;
+        ppy[p] = y - oy;
+        pphase[p] = Math.random() * Math.PI * 2;
+        // Right edge leaves first; a little jitter keeps the front ragged.
+        pdelay[p] = clamp((maxX - x) / span * 0.55 + Math.random() * 0.10, 0, 0.65);
+        pcolor[p] = colorOf(idx);
+        pletter[p] = g;
+        p++;
+      }
+    }
+    pCount = n;
+    dissolveReady = true;
+  }
+
+  function stepParticles(t, dt) {
+    const scale = viewW / 390;                       // same relative drift on any screen
+    const toX = scale * dpr / cellW, toY = scale * dpr / cellH;   // CSS px -> cells
+    const since = t - RENDER_END;
+    for (let p = 0; p < pCount; p++) {
+      if (since < pdelay[p] || palpha[p] <= 0) continue;
+      pvx[p] += 60 * dt;
+      ppx[p] += pvx[p] * dt * toX;
+      ppy[p] += Math.sin(t * 3 + pphase[p]) * 18 * dt * toY;
+      palpha[p] -= dt / FADE_SEC;
+    }
+  }
+
+  function drawParticles() {
+    for (let p = 0; p < pCount; p++) {
+      if (palpha[p] <= 0.01) continue;
+      const x = centerX + ppx[p] * cellW, y = centerY + ppy[p] * cellH;
+      if (x > W || x < -cellW || y > H || y < -cellH) continue;
+      ctx.globalAlpha = palpha[p];
+      drawGlyph(pcolor[p], pletter[p], x, y);
+      growBounds(x, y);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  9. Main loop
+   * ------------------------------------------------------------------ */
+  let elapsed = 0, prevT = 0, last = -1, needLayout = true;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (needLayout) { needLayout = false; layout(); }
+
+    // The clock runs on the clamped delta, so a hidden tab pauses the scene.
+    const dt = last < 0 ? 0 : clamp((now - last) / 1000, 0, 0.05);
+    last = now;
+    elapsed = (elapsed + dt) % CYCLE_SEC;
+    const t = elapsed;
+    if (t < prevT) { pCount = 0; dissolveReady = false; }
+    prevT = t;
+
+    clearStage();
+    if (t < RENDER_END) {
+      dissolveReady = false;
+      rasterize(t);
+      drawCells();
+    } else {
+      if (!dissolveReady) snapshotParticles();
+      stepParticles(t, dt);
+      drawParticles();
+    }
+    applyGlow();
+  }
+
+  const askLayout = () => { needLayout = true; };
+  window.addEventListener('resize', askLayout);
+  window.addEventListener('orientationchange', () => { askLayout(); setTimeout(askLayout, 300); });
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', askLayout);
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
